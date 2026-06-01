@@ -189,44 +189,66 @@ This is a natural two-turn tool-use pattern. The agent never auto-executes — i
 - Batching already works well (500 rows/batch, concurrency 3).
 - For 1M objects: ~2000 batches, ~667 concurrent rounds. This is fine — each batch is a single Supabase insert.
 
-### Progress Output
+### Streaming Execution
 
-For large imports, users need feedback during execution. Both CLI and API support progress reporting.
+The execute endpoint streams events as NDJSON (newline-delimited JSON). Each `s3:put` event is streamed to the client as it's inserted — the events themselves *are* the progress signal. No separate progress protocol needed.
 
-**CLI progress (stderr):**
+**Stream format:**
+
 ```
-Importing 12,308 objects...
-  [=====>                    ] 2,500 / 12,308  (20%)
-  [===========>              ] 6,000 / 12,308  (49%)
-  [=========================>] 12,308 / 12,308 (100%)
-
-Done — imported 12,308 objects (3 errors).
+{"event":{"id":"abc","op":"s3:put","remote_path":"s3://bucket/photo1.jpg","content_type":"photo",...}}
+{"event":{"id":"def","op":"s3:put","remote_path":"s3://bucket/photo2.jpg","content_type":"photo",...}}
+...
+{"error":{"message":"batch insert failed","keys":["bad1.jpg","bad2.jpg"],"code":"23505"}}
+...
+{"done":{"imported":12305,"errors":3,"total":12308}}
 ```
 
-Progress writes to stderr so stdout remains clean for `--format json`. The progress bar updates after each batch completes (500 objects default).
+Three message types:
+- `{"event": ...}` — successfully inserted event (one per object)
+- `{"error": ...}` — batch failure with affected keys and error details
+- `{"done": ...}` — final summary (always the last line)
 
-**API progress:** The `POST /api/buckets/{id}/import` response includes the final counts as today. Real-time progress for the API is out of scope — the CLI gets progress because it controls the execution loop directly (it could call a streaming endpoint in the future, but for now the CLI calls the library function directly rather than going through the API for the execute phase).
+**Library level:** `importBucket()` accepts an `onEvent` callback:
+```typescript
+opts.onEvent?: (msg: ImportStreamMessage) => void
+```
+Fires for each inserted event and each error. The API route pipes callbacks to the NDJSON response stream.
 
-**Agent progress:** The agent tool returns the final result. For long imports, the agent can tell the user "This may take a moment — importing 12,308 objects..." before calling the tool. Real-time streaming progress to the agent is out of scope.
+**Client rendering:**
+
+| Consumer | Behavior |
+|----------|----------|
+| **CLI** | Counts events, renders progress bar on stderr. `--verbose` prints each key. |
+| **Web UI** | Consumes stream, shows live progress + optional event feed |
+| **Agent** | Awaits full stream, returns final `done` summary to the model. Could show "importing..." to user while streaming. |
+
+**Why stream every event (not batch summaries):**
+- The client has full information to render however it wants — progress bar, live feed, error list
+- Errors are inline with the objects they affected, not aggregated into a count
+- Resumability: if the stream disconnects, the client knows exactly which events were confirmed
+
+**Future optimization:** A `?detail=summary` query parameter could return only batch-level summaries (count, sample key) instead of full events. Not needed now — optimize when the data volume is actually a problem.
 
 ## Scope
 
 ### In Scope
 - `POST /api/buckets/{id}/import/plan` endpoint (persists plan as event)
-- Modify `POST /api/buckets/{id}/import` to accept optional `plan_id`
+- `POST /api/buckets/{id}/import` streams NDJSON (events + errors + done)
 - Plan events (`op: "import:plan"`) with summary metadata
 - Imported events link to plan via `parent_id`
-- CLI two-phase flow with confirmation prompt
-- CLI progress bar (stderr) during execution
+- `onEvent` callback on `importBucket()` library function
+- CLI two-phase flow with confirmation prompt + streaming progress bar
 - `--yes`, `--plan-only` flags; deprecate `--dry-run`
 - `import_bucket` agent tool with plan/confirm pattern
 - `listS3Objects` returns `truncated` flag instead of throwing at MAX_PAGES
+- Inline error reporting (per-batch errors streamed with affected keys)
 
 ### Out of Scope
 - Streaming/cursor-based S3 listing (future spec if needed)
 - Importing modified objects (existing design decision — sync handles these)
-- Real-time progress streaming via API or agent (CLI progress only in this spec)
 - Plan cleanup/garbage collection (old plan events are harmless)
+- Summary-only stream mode (`?detail=summary`) — optimize later if needed
 
 ## Dependencies
 
@@ -249,4 +271,5 @@ Progress writes to stderr so stdout remains clean for `--format json`. The progr
 - The agent tool uses a single tool name with an optional `confirm_plan_id` parameter rather than two separate tools. This keeps the tool list small and the flow is clear: no plan_id = plan, with plan_id = execute.
 - `--dry-run` is kept as a hidden alias for backwards compatibility but `--plan-only` is the documented flag going forward.
 - Content type breakdown uses the existing `detectContentType()` function, which works from file extensions. No new detection logic needed.
-- CLI progress writes to stderr so `--format json` stdout remains clean.
+- **Streaming execution via NDJSON.** Every inserted event is streamed to the client. The events are the progress — no separate progress protocol. Errors are inline. Future `?detail=summary` mode can reduce verbosity if needed.
+- CLI progress bar renders on stderr from the event stream. `--verbose` prints each key.
