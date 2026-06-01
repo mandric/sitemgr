@@ -173,21 +173,20 @@ This is a natural two-turn tool-use pattern. The agent never auto-executes — i
 
 ### Scale Handling
 
-**Current hard limit:** 1M objects (MAX_PAGES = 1000, 1000 keys/page). This is a sensible safety cap but should be surfaced, not hidden.
+**Remove the arbitrary MAX_PAGES cap.** The current `listS3Objects()` throws after 1000 pages (1M objects). This is a blunt guard against infinite pagination loops, but it caps legitimate large buckets. Replace with forward-progress detection:
+- If the continuation token repeats → break (stuck)
+- If a page returns 0 new objects → break (empty page)
+- Otherwise → keep going
 
-**Plan-phase behavior when truncated:**
-- `listS3Objects()` already throws at MAX_PAGES. Change it to return a `truncated: boolean` flag instead of throwing.
-- The plan surfaces the truncation: `warning: "Listing stopped at 1,000,000 objects. Use --prefix to scope the import to a subset."`
-- The user can then re-run with `--prefix photos/2024/` to work through the bucket in chunks.
+This protects against broken S3 APIs without imposing artificial limits on bucket size. (Separate from this spec — can be done as a standalone fix.)
 
 **Memory considerations:**
-- 1M `ScanObjectEntry` objects (~200 bytes each) ≈ 200 MB. Acceptable for a server-side operation.
+- At scale, `listS3Objects()` loads all objects into memory. 1M objects (~200 bytes each) ≈ 200 MB — acceptable. At 10M objects (~2 GB), this becomes a concern. For v1, the plan phase will warn if the listing is very large. Streaming the S3 listing (processing objects as pages arrive instead of collecting all) is a future optimization if buckets routinely exceed a few million objects.
 - The event-side query is already paginated (SCAN_EVENTS_PAGE_SIZE = 1000).
-- No change to the fundamental approach — streaming the S3 listing would add complexity without clear benefit at the 1M scale. If buckets larger than 1M become common, a future spec can introduce cursor-based pagination with server-side state.
 
 **Execution-phase behavior at scale:**
 - Batching already works well (500 rows/batch, concurrency 3).
-- For 1M objects: ~2000 batches, ~667 concurrent rounds. This is fine — each batch is a single Supabase insert.
+- For 1M objects: ~2000 batches, ~667 concurrent rounds. Each batch is a single Supabase insert.
 
 ### Streaming Execution
 
@@ -241,7 +240,7 @@ Fires for each inserted event and each error. The API route pipes callbacks to t
 - CLI two-phase flow with confirmation prompt + streaming progress bar
 - `--yes`, `--plan-only` flags; deprecate `--dry-run`
 - `import_bucket` agent tool with plan/confirm pattern
-- `listS3Objects` returns `truncated` flag instead of throwing at MAX_PAGES
+- `listS3Objects` replaces MAX_PAGES cap with forward-progress detection
 - Inline error reporting (per-batch errors streamed with affected keys)
 
 ### Out of Scope
